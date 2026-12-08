@@ -1,0 +1,3 @@
+{
+  "install": "if command -v rustup >/dev/null 2>&1; then rustup component add clippy rustfmt; fi && cargo fetch --locked --target \"$(rustc -vV | awk '/^host:/ {print $2}')\""
+}
