@@ -195,6 +195,17 @@ cargo build --release --locked
 ./test_autoscroll.sh
 ```
 
+### Automatisierter Build & Release (GitHub Actions)
+
+Der Workflow `.github/workflows/build.yml` prüft bei jedem Push auf `main`, bei Pull Requests, bei `v*`-Tags sowie bei manuellem Start (`workflow_dispatch`) die Versionskonsistenz (`Cargo.toml` vs. `build_deb.sh`), führt `clippy` und alle Unit-Tests (Standard & `--features debug-dbus`) aus und baut das Release-Binary sowie das `.deb`-Paket auf `ubuntu-24.04`. Die fertigen Dateien (`breeze-autoscroll_<version>_amd64.deb`, `breeze-autoscroll-v<version>-linux-amd64` und `SHA256SUMS.txt`) werden als GitHub-Actions-Artefakte hochgeladen, ohne Binaries ins Git-Repository zu committen.
+
+Um nach dem Abgleich der Version in `Cargo.toml` und `build_deb.sh` ein GitHub Release mit diesen Assets zu veröffentlichen:
+
+```bash
+git tag v2.3.0
+git push origin v2.3.0
+```
+
 ### Deinstallation
 
 ```bash

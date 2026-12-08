@@ -1,0 +1,188 @@
+name: Build & Release Breeze Autoscroll
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    name: Build & Package (Linux amd64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify version metadata
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          DEB_VERSION="$(sed -n 's/^VERSION="\([^"]*\)"$/\1/p' build_deb.sh)"
+
+          if [ -z "${CARGO_VERSION}" ] || [ -z "${DEB_VERSION}" ]; then
+            echo "::error::Konnte Version aus Cargo.toml oder build_deb.sh nicht auslesen."
+            exit 1
+          fi
+
+          if [ "${CARGO_VERSION}" != "${DEB_VERSION}" ]; then
+            echo "::error::Versionskonflikt: Cargo.toml (${CARGO_VERSION}) != build_deb.sh (${DEB_VERSION})."
+            exit 1
+          fi
+
+          if [ "${REF_TYPE}" = "tag" ] && [ "${REF_NAME}" != "v${CARGO_VERSION}" ]; then
+            echo "::error::Tag '${REF_NAME}' stimmt nicht mit Cargo.toml-Version 'v${CARGO_VERSION}' überein."
+            exit 1
+          fi
+
+          echo "version=${CARGO_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Verifizierte Version: ${CARGO_VERSION}"
+
+      - name: Run Clippy (default & debug-dbus)
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --features debug-dbus -- -D warnings
+
+      - name: Run Unit Tests (default & debug-dbus)
+        run: |
+          set -euo pipefail
+          cargo test --locked --verbose
+          cargo test --locked --features debug-dbus --verbose
+
+      - name: Build Release Binary & Debian (.deb) Package
+        run: |
+          set -euo pipefail
+          bash ./build_deb.sh
+
+      - name: Smoke-Test Binary & Inspect .deb Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/release/breeze-autoscroll"
+          DEB="breeze-autoscroll_${VERSION}_amd64.deb"
+
+          VERSION_OUT="$("${BIN}" --version)"
+          echo "${VERSION_OUT}"
+          if [ "${VERSION_OUT}" != "breeze-autoscroll ${VERSION}" ]; then
+            echo "::error::Unerwartete --version-Ausgabe: '${VERSION_OUT}'"
+            exit 1
+          fi
+
+          "${BIN}" --help > /dev/null
+
+          dpkg-deb --info "${DEB}"
+          DEB_CONTENTS="$(dpkg-deb --contents "${DEB}")"
+          echo "${DEB_CONTENTS}"
+
+          for expected in \
+            "./usr/bin/breeze-autoscroll" \
+            "./usr/share/applications/breeze-autoscroll.desktop" \
+            "./usr/lib/systemd/user/breeze-autoscroll.service" \
+            "./etc/udev/rules.d/70-uinput-autoscroll.rules"; do
+            if ! grep -Fq "${expected}" <<< "${DEB_CONTENTS}"; then
+              echo "::error::Erwartete Datei '${expected}' fehlt im .deb-Paket."
+              exit 1
+            fi
+          done
+
+      - name: Stage Release Artifacts & Generate SHA256SUMS
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf artifacts
+          mkdir -p artifacts
+
+          DEB="breeze-autoscroll_${VERSION}_amd64.deb"
+          OUT_BIN="breeze-autoscroll-v${VERSION}-linux-amd64"
+
+          cp "${DEB}" "artifacts/${DEB}"
+          install -m 755 target/release/breeze-autoscroll "artifacts/${OUT_BIN}"
+
+          (
+            cd artifacts
+            sha256sum "${DEB}" "${OUT_BIN}" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: breeze-autoscroll-linux-amd64
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: breeze-autoscroll-linux-amd64
+          path: artifacts
+
+      - name: Verify Artifact Checksums
+        run: |
+          set -euo pipefail
+          (
+            cd artifacts
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Publish Release Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/* --clobber
+          elif [[ "${TAG}" == *-* ]]; then
+            gh release create "${TAG}" artifacts/* \
+              --title "Breeze Autoscroll ${TAG}" \
+              --generate-notes \
+              --prerelease
+          else
+            gh release create "${TAG}" artifacts/* \
+              --title "Breeze Autoscroll ${TAG}" \
+              --generate-notes
+          fi
